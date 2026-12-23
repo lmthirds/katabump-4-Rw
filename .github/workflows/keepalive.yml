@@ -1,0 +1,127 @@
+name: Repository Keepalive
+
+on:
+  schedule:
+    # 每周一、周四 UTC 04:18（北京时间 12:18）自动巡检一次，避开整点排队高峰
+    - cron: '18 4 * * 1,4'
+  workflow_dispatch:
+    inputs:
+      force_commit:
+        description: '是否忽略 45 天间隔立即执行一次保活提交（首次部署验证选 true）'
+        required: false
+        default: 'true'
+        type: choice
+        options:
+          - 'true'
+          - 'false'
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: repo-keepalive-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # 优先使用个人访问令牌 KEEPALIVE_PAT（确保计入真实账号活跃度），未配置时自动回退至 GITHUB_TOKEN
+          token: ${{ secrets.KEEPALIVE_PAT || github.token }}
+          fetch-depth: 0
+
+      - name: Check inactivity and commit keepalive file
+        env:
+          THRESHOLD_DAYS: '45'
+          EVENT_NAME: ${{ github.event_name }}
+          FORCE_COMMIT: ${{ github.event.inputs.force_commit || 'true' }}
+          KEEPALIVE_PAT_TOKEN: ${{ secrets.KEEPALIVE_PAT }}
+          TARGET_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if [ -n "${KEEPALIVE_PAT_TOKEN}" ]; then
+            echo "✅ 已检测到 KEEPALIVE_PAT，本次推送将以真实用户身份刷新仓库活跃度。"
+          else
+            echo "⚠️ 未检测到 Secrets 中的 KEEPALIVE_PAT，当前回退使用默认 GITHUB_TOKEN。"
+            echo "   提示：公有仓库建议配置 KEEPALIVE_PAT，避免机器人提交不重置 60 天休眠计时器。"
+          fi
+
+          LAST_COMMIT_TS=$(git log -1 --format=%ct)
+          NOW_TS=$(date +%s)
+          DIFF_SECONDS=$(( NOW_TS - LAST_COMMIT_TS ))
+          if [ "${DIFF_SECONDS}" -lt 0 ]; then
+            DIFF_SECONDS=0
+          fi
+          DIFF_DAYS=$(( DIFF_SECONDS / 86400 ))
+
+          echo "📊 仓库上次提交距今：${DIFF_DAYS} 天（自动保活阈值：${THRESHOLD_DAYS} 天）"
+
+          SHOULD_COMMIT="false"
+          REASON=""
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${FORCE_COMMIT}" = "true" ]; then
+            SHOULD_COMMIT="true"
+            REASON="手动触发验证 (force_commit=true)"
+          elif [ "${DIFF_DAYS}" -ge "${THRESHOLD_DAYS}" ]; then
+            SHOULD_COMMIT="true"
+            REASON="距上次提交已达 ${DIFF_DAYS} 天 (>= ${THRESHOLD_DAYS} 天)"
+          fi
+
+          if [ "${SHOULD_COMMIT}" != "true" ]; then
+            echo "⏭️ 未达到 45 天保活阈值，本次跳过提交，避免污染提交历史。"
+            exit 0
+          fi
+
+          echo "🚀 触发保活提交，原因：${REASON}"
+
+          TIMESTAMP_CST=$(TZ='Asia/Shanghai' date '+%Y-%m-%d %H:%M:%S CST')
+          printf 'Last keepalive timestamp: %s\nTrigger reason: %s\n' "${TIMESTAMP_CST}" "${REASON}" > keepalive.txt
+
+          git config user.name "${GITHUB_ACTOR}"
+          git config user.email "${GITHUB_ACTOR_ID:-41898282}+${GITHUB_ACTOR}@users.noreply.github.com"
+
+          # 仅精确暂存 keepalive.txt，不使用 git add .，防止把续期截图或临时日志泄露到公有库
+          git add keepalive.txt
+
+          if git diff --cached --quiet; then
+            echo "ℹ️ 文件内容无变化，无需重复提交。"
+            exit 0
+          fi
+
+          git commit -m "chore(keepalive): refresh repository activity (${TIMESTAMP_CST})"
+          git pull --rebase origin "${TARGET_BRANCH}"
+          git push origin "HEAD:${TARGET_BRANCH}"
+          echo "🎉 保活文件 keepalive.txt 已成功提交并推送至 ${TARGET_BRANCH} 分支！"
+
+      - name: Auto re-enable inactive workflows (Dual Insurance)
+        env:
+          GH_TOKEN: ${{ secrets.KEEPALIVE_PAT }}
+          REPO: ${{ github.repository }}
+        run: |
+          set +e
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "⏭️ 未配置 KEEPALIVE_PAT，跳过 API 自动唤醒巡检。"
+            exit 0
+          fi
+          echo "🔍 检查仓库内是否存在因休眠或 Fork 被停用的定时工作流..."
+          DISABLED_LIST=$(gh api "/repos/${REPO}/actions/workflows" --jq '.workflows[] | select(.state == "disabled_inactivity" or .state == "disabled_fork") | "\(.id)|\(.name)|\(.state)"' 2>/dev/null)
+          if [ -z "${DISABLED_LIST}" ]; then
+            echo "✅ 所有工作流当前均处于正常激活状态。"
+            exit 0
+          fi
+          printf '%s\n' "${DISABLED_LIST}" | while IFS='|' read -r WF_ID WF_NAME WF_STATE; do
+            if [ -n "${WF_ID}" ]; then
+              echo "🔄 正在通过 API 自动重新启用工作流: ${WF_NAME} (${WF_STATE})..."
+              if gh api -X PUT "/repos/${REPO}/actions/workflows/${WF_ID}/enable" >/dev/null 2>&1; then
+                echo "✅ 已重新启用: ${WF_NAME}"
+              else
+                echo "⚠️ 无法自动启用 ${WF_NAME}（请确认 KEEPALIVE_PAT 已勾选 Actions: Read and write 权限）"
+              fi
+            fi
+          done
